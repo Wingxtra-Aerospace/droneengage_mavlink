@@ -6,6 +6,7 @@
 
 #include "./de_common/de_databus/configFile.hpp"
 #include "./de_common/de_databus/de_module.hpp"
+#include "./de_common/de_databus/de_facade_base.hpp"
 #include "./de_common/de_databus/localConfigFile.hpp"
 #include "./de_common/de_databus/messages.hpp"
 #include "./de_common/de_databus/udpClient.hpp"
@@ -22,6 +23,7 @@
 #include "fcb_main.hpp"
 #include "fcb_traffic_optimizer.hpp"
 #include "tracking/fcb_tracking_manager.hpp"
+#include "precland/fcb_precland_manager.hpp"
 #include "version.h"
 
 using namespace de;
@@ -39,7 +41,7 @@ using namespace de;
         TYPE_AndruavMessage_ChangeSpeed,                                       \
         TYPE_AndruavMessage_TrackingTarget_ACTION,                             \
         TYPE_AndruavMessage_TrackingTargetLocation,                            \
-        TYPE_AndruavMessage_TargetTracking_STATUS,                             \
+        TYPE_AndruavMessage_TrackingTarget_STATUS,                             \
         TYPE_AndruavMessage_UploadWayPoints,                                   \
         TYPE_AndruavMessage_RemoteControlSettings,                             \
         TYPE_AndruavMessage_SET_HOME_LOCATION,                                 \
@@ -52,6 +54,9 @@ using namespace de;
         TYPE_AndruavMessage_UDPProxy_Info, TYPE_AndruavSystem_UDPProxy,        \
         TYPE_AndruavMessage_P2P_ACTION, TYPE_AndruavMessage_P2P_STATUS,        \
         TYPE_AndruavMessage_Upload_DE_Mission,                                 \
+        TYPE_AndruavMessage_DEPilot_Control,                                   \
+        TYPE_AndruavMessage_PRECLAND_TARGET,                                   \
+        TYPE_AndruavMessage_PRECLAND_STATUS,                                   \
         TYPE_AndruavMessage_CONFIG_ACTION, TYPE_AndruavMessage_DUMMY           \
   }
 
@@ -76,6 +81,8 @@ de::fcb::CFCBAndruavMessageParser &cAndruavResalaParser =
     de::fcb::CFCBAndruavMessageParser::getInstance();
 de::fcb::tracking::CTrackingManager &cTracking_manager =
     de::fcb::tracking::CTrackingManager::getInstance();
+de::fcb::precland::CPreclandManager &cPrecland_manager =
+    de::fcb::precland::CPreclandManager::getInstance();
 de::CConfigFile &cConfigFile = CConfigFile::getInstance();
 de::CLocalConfigFile &cLocalConfigFile = de::CLocalConfigFile::getInstance();
 
@@ -173,7 +180,7 @@ void _onConnectionStatusChanged(const int status) {
 // called from: void de::comm::CModule::onReceive
 void onReceive(const char *message, int len, Json_de jMsg) {
 
-#ifdef DEBUG
+#ifdef DDEBUG
   std::cout << _INFO_CONSOLE_TEXT << "RX MSG: :len " << std::to_string(len)
             << ":" << message << _NORMAL_CONSOLE_TEXT_ << std::endl;
 #endif
@@ -324,7 +331,8 @@ void initDEModule(int argc, char *argv[]) {
 
   cModule.setMessageOnReceive(&onReceive);
 
-  int udp_chunk_size = DEFAULT_UDP_DATABUS_PACKET_SIZE;
+  // 0 = auto-detect: CModule::init() picks 8192 for localhost, 1472 for remote.
+  int udp_chunk_size = 0;
 
   if (validateField(jsonConfig, "s2s_udp_packet_size",
                     Json_de::value_t::string)) {
@@ -334,14 +342,19 @@ void initDEModule(int argc, char *argv[]) {
     std::cout << _INFO_CONSOLE_BOLD_TEXT << "WARNING:" << _INFO_CONSOLE_TEXT
               << " MISSING FIELD " << _ERROR_CONSOLE_BOLD_TEXT_
               << "s2s_udp_packet_size " << _INFO_CONSOLE_TEXT
-              << "is missing in config file. default value "
-              << _ERROR_CONSOLE_BOLD_TEXT_
-              << std::to_string(DEFAULT_UDP_DATABUS_PACKET_SIZE)
-              << _INFO_CONSOLE_TEXT << " is used." << _NORMAL_CONSOLE_TEXT_
+              << "is missing in config file. Auto-detect mode is used."
+              << _NORMAL_CONSOLE_TEXT_
               << std::endl;
   }
 
+  bool use_unix_socket = false;
+  if (validateField(jsonConfig, "use_unix_socket",
+                    Json_de::value_t::boolean)) {
+    use_unix_socket = jsonConfig["use_unix_socket"].get<bool>();
+  }
+
   cTracking_manager.init();
+  cPrecland_manager.init();
 
   // UDP Server
   cModule.init(
@@ -350,7 +363,8 @@ void initDEModule(int argc, char *argv[]) {
       jsonConfig["s2s_udp_listening_ip"].get<std::string>().c_str(),
       std::stoi(
           jsonConfig["s2s_udp_listening_port"].get<std::string>().c_str()),
-      udp_chunk_size);
+      udp_chunk_size,
+      use_unix_socket);
 }
 
 /**
@@ -381,6 +395,10 @@ void init(int argc, char *argv[]) {
   cConfigFile.initConfigFile(configName.c_str());
   cLocalConfigFile.InitConfigFile(localConfigName.c_str());
 
+  // Apply device-specific overrides from the gitignored *.local file on top
+  // of the published config, in memory only. The published file stays clean.
+  cConfigFile.applyLocalOverrides(cLocalConfigFile.GetConfigJSON());
+
   const Json_de &jsonConfig = cConfigFile.GetConfigJSON();
   
   // Retrieve or Create unique ModuleKey
@@ -406,6 +424,10 @@ void init(int argc, char *argv[]) {
 
   // should be last
   initDEModule(argc, argv);
+
+  // de_mavlink is a MAVLink bridge with moderate memory use; tighten the
+  // generic 500MB/20MB-h defaults so a real leak trips WARNING/CRITICAL.
+  de::comm::CFacade_Base::getInstance().configureMemoryStatus(300, 15);
 }
 
 void uninit() {

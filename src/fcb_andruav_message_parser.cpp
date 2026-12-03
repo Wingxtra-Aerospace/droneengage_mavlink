@@ -4,11 +4,15 @@
 #include "./de_common/de_databus/messages.hpp"
 #include "./de_common/helpers/colors.hpp"
 #include "./de_common/helpers/helpers.hpp"
+#include "./de_pilot/fcb_de_pilot_change_altitude.hpp"
+#include "./de_pilot/fcb_de_pilot_manager.hpp"
+#include "./de_pilot/fcb_de_pilot_tracking.hpp"
 #include "./geofence/fcb_geo_fence_base.hpp"
 #include "./geofence/fcb_geo_fence_manager.hpp"
 #include "defines.hpp"
 #include "fcb_modes.hpp"
 #include "plog/Initializers/RollingFileInitializer.h"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <plog/Log.h>
@@ -62,15 +66,15 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
 
     const int andruav_mode = cmd["F"].get<int>();
     uint32_t ardupilot_mode, ardupilot_custom_mode, ardupilot_custom_sub_mode;
-    
+
     CFCBModes::getArduPilotMode(
         andruav_mode, m_fcbMain.getAndruavVehicleInfo().vehicle_type,
         ardupilot_mode, ardupilot_custom_mode, ardupilot_custom_sub_mode);
-    
+
     if (ardupilot_mode == E_UNDEFINED_MODE) {
       return;
     }
-    
+
     mavlinksdk::CMavlinkCommand::getInstance().doSetMode(
         ardupilot_mode, ardupilot_custom_mode, ardupilot_custom_sub_mode);
   } break;
@@ -89,10 +93,21 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
         (!validateField(cmd, "a", Json_de::value_t::number_unsigned)))
       return;
     double altitude = cmd["a"].get<double>();
-    if (mavlinksdk::CVehicle::getInstance().isFlying() == true) {
-      mavlinksdk::CMavlinkCommand::getInstance().changeAltitude(altitude);
+
+    if (depilot::CDEPilotManager::getInstance().getActive()) {
+      // Use DRONEENGAGE_PILOT control
+      // Not flying - execute takeoff
+      std::cout << _INFO_CONSOLE_BOLD_TEXT << "DEPILOT: Initiating takeoff to "
+                << altitude << "m" << _NORMAL_CONSOLE_TEXT_ << std::endl;
+      depilot::CDEPilotManager::getInstance().do_ChangeAltitude(altitude);
+
     } else {
-      mavlinksdk::CMavlinkCommand::getInstance().takeOff(altitude);
+      // Use existing MAVLink commands
+      if (mavlinksdk::CVehicle::getInstance().isFlying() == true) {
+        mavlinksdk::CMavlinkCommand::getInstance().changeAltitude(altitude);
+      } else {
+        mavlinksdk::CMavlinkCommand::getInstance().takeOff(altitude);
+      }
     }
   } break;
 
@@ -140,8 +155,7 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
 
     const double latitude = cmd["a"].get<double>();
     const double longitude = cmd["g"].get<double>();
-    double altitude = vehicle.getMsgGlobalPositionInt()
-                          .relative_alt;
+    double altitude = vehicle.getMsgGlobalPositionInt().relative_alt;
     if (cmd.contains("l") == true) {
       if ((!validateField(cmd, "l", Json_de::value_t::number_float)) &&
           (!validateField(cmd, "l", Json_de::value_t::number_unsigned)))
@@ -220,8 +234,20 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
     bool is_clock_wise = cmd["C"].get<bool>();
     bool is_relative = cmd["L"].get<bool>();
 
-    mavlinksdk::CMavlinkCommand::getInstance().setYawCondition(
-        target_angle, turn_rate, is_clock_wise, is_relative);
+    // Check if DE-PILOT is active
+    if (de::fcb::depilot::CDEPilotManager::getInstance().getActive()) {
+      std::cout << _INFO_CONSOLE_BOLD_TEXT
+                << "DoYAW: Using DE-PILOT for yaw control"
+                << _NORMAL_CONSOLE_TEXT_ << std::endl;
+      de::fcb::depilot::CDEPilotManager::getInstance().do_SetYaw(
+          target_angle, turn_rate, is_clock_wise, is_relative);
+    } else {
+      std::cout << _INFO_CONSOLE_BOLD_TEXT
+                << "DoYAW: Using direct MAVLink command (DE-PILOT not active)"
+                << _NORMAL_CONSOLE_TEXT_ << std::endl;
+      mavlinksdk::CMavlinkCommand::getInstance().setYawCondition(
+          target_angle, turn_rate, is_clock_wise, is_relative);
+    }
   } break;
 
   case TYPE_AndruavMessage_ChangeSpeed: {
@@ -425,20 +451,84 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
         std::string(ANDRUAV_PROTOCOL_SENDER_ALL));
   } break;
 
-  case TYPE_AndruavMessage_Sync_EventFire: { // This can be an event from remote
-                                             // unit or from anothe module.
-
-    // if (validateField(cmd, "a", Json_de::value_t::number_unsigned))
-    // {
-    //     // add mission-id event to event list.
-    //     // dependent paused mission should be fired as a response.
-    //     m_mission_manager.mavlinkMissionItemStartedEvent(cmd["a"].get<int>());
-    // }
+  case TYPE_AndruavMessage_Sync_EventFire: { 
+    
+    // This can be an event from remote
+    // unit or from anothe module.
 
     if (validateField(cmd, "d", Json_de::value_t::string)) {
       // string droneengage event format.
       m_mission_manager.deEventFiredExternally(cmd["d"].get<std::string>());
     }
+  } break;
+
+  case TYPE_AndruavMessage_DEPilot_Control: {
+    /*
+        e: enable/disable DEPILOT 
+
+        m: switch to one of the following mode if ([e]!=true)
+     */
+    if (m_fcbMain.getAndruavVehicleInfo().is_gcs_blocked)
+      break;
+    if ((!m_is_system) && ((permission & PERMISSION_ALLOW_GCS_MODES_CONTROL) !=
+                           PERMISSION_ALLOW_GCS_MODES_CONTROL)) {
+      std::cout << _INFO_CONSOLE_BOLD_TEXT
+                << "DEPilot_Control: " << _ERROR_CONSOLE_BOLD_TEXT_
+                << "Permission Denied." << _NORMAL_CONSOLE_TEXT_ << std::endl;
+      break;
+    }
+    
+    const bool enqueue = (validateField(cmd, "q", Json_de::value_t::boolean))? cmd["q"].get<bool>():false;
+    const int time_duration_ms = (validateField(cmd, "d", Json_de::value_t::number_unsigned))? cmd["d"].get<int>():0;
+    const int de_mode = (validateField(cmd, "m", Json_de::value_t::number_unsigned))? cmd["m"].get<int>():static_cast<int>(DEPILOT_OP_DISABLED);
+    const double de_yaw_deg = (validateField(cmd, "y", Json_de::value_t::number_float)|| validateField(cmd, "y", Json_de::value_t::number_unsigned))? cmd["y"].get<double>():0.0f;
+    const double target_altitude_m = (validateField(cmd, "l", Json_de::value_t::number_float) || validateField(cmd, "l", Json_de::value_t::number_unsigned))? cmd["l"].get<double>():0.0f;
+
+    UNUSED(de_yaw_deg);
+
+    if (validateField(cmd, "e", Json_de::value_t::boolean))
+    {
+
+      bool enabled = cmd["e"].get<bool>();
+      de::fcb::depilot::CDEPilotManager::getInstance().setActive(enabled);
+      std::cout << _SUCCESS_CONSOLE_TEXT_
+                << "DRONEENGAGE_PILOT: " << (enabled ? "Enabled" : "Disabled")
+                << _NORMAL_CONSOLE_TEXT_ << std::endl;
+      
+      if (!enabled) break;
+    }
+
+    if (de_mode!= DEPILOT_OP_DISABLED)
+    {
+      DRONEENGAGE_PILOT_OPERATION mode = static_cast<DRONEENGAGE_PILOT_OPERATION>(de_mode);
+        switch (mode) {
+          case DRONEENGAGE_PILOT_OPERATION::DEPILOT_OP_STABILIZATION:
+          {
+            de::fcb::depilot::CDEPilotManager::getInstance().do_Stabilize(time_duration_ms, enqueue);
+          }
+          break;
+
+          case DRONEENGAGE_PILOT_OPERATION::DEPILOT_OP_CHANGE_ALTITUDE:
+          {
+            de::fcb::depilot::CDEPilotManager::getInstance().do_ChangeAltitude(target_altitude_m, enqueue);
+          }
+          break;
+
+          case DRONEENGAGE_PILOT_OPERATION::DEPILOT_OP_TRACKING:
+          {
+            de::fcb::depilot::CDEPilotManager::getInstance().do_Tracking(enqueue);
+          }
+          break;
+        }
+
+      if (de_yaw_deg!=0)
+      {
+          de::fcb::depilot::CDEPilotManager::getInstance().do_SetYaw(
+            de_yaw_deg, 30.0, false, false);
+      }
+    }
+  
+
   } break;
 
   case TYPE_AndruavMessage_RemoteControl2: {
@@ -471,50 +561,45 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
     if (!validateField(cmd, "E", Json_de::value_t::number_unsigned))
       return;
 
-    int16_t rc_channels[18] = {SKIP_RC_CHANNEL};
+    int16_t de_rc_channels[18];
+    std::fill_n(de_rc_channels, 18, SKIP_RC_CHANNEL);
     const RCMAP_CHANNELS_MAP_INFO_STRUCT rc_map =
         m_fcbMain.getRCChannelsMapInfo();
     if ((rc_map.use_smart_rc) && (rc_map.is_valid)) {
-      rc_channels[rc_map.rcmap_yaw] =
+      de_rc_channels[rc_map.rcmap_yaw] =
           1000 -
           cmd["R"].get<int>(); // to be aligned with default settings of Ardu
-      rc_channels[rc_map.rcmap_throttle] = 
-          1000 -
-          cmd["T"].get<int>();
-      rc_channels[rc_map.rcmap_roll] =
+      de_rc_channels[rc_map.rcmap_throttle] = 1000 - cmd["T"].get<int>();
+      de_rc_channels[rc_map.rcmap_roll] =
           1000 -
           cmd["A"].get<int>(); // to be aligned with default settings of Ardu
-      rc_channels[rc_map.rcmap_pitch] = 1000 - cmd["E"].get<int>();
-    } else {
-      rc_channels[3] =
+      de_rc_channels[rc_map.rcmap_pitch] = 1000 - cmd["E"].get<int>();
+    } 
+    else {
+      de_rc_channels[3] =
           1000 -
           cmd["R"].get<int>(); // to be aligned with default settings of Ardu
-      rc_channels[2] = 
-          1000 -
-          cmd["T"].get<int>();
-      rc_channels[0] =
+      de_rc_channels[2] = 1000 - cmd["T"].get<int>();
+      de_rc_channels[0] =
           1000 -
           cmd["A"].get<int>(); // to be aligned with default settings of Ardu
-      rc_channels[1] = 
-          1000 -
-          cmd["E"].get<int>();
-      rc_channels[4] = validateField(cmd, "w", Json_de::value_t::number_integer)
+      de_rc_channels[1] = 1000 - cmd["E"].get<int>();
+      de_rc_channels[4] = validateField(cmd, "w", Json_de::value_t::number_integer)
                            ? cmd["w"].get<int>()
                            : SKIP_RC_CHANNEL;
-      rc_channels[5] = validateField(cmd, "x", Json_de::value_t::number_integer)
+      de_rc_channels[5] = validateField(cmd, "x", Json_de::value_t::number_integer)
                            ? cmd["x"].get<int>()
                            : SKIP_RC_CHANNEL;
-      rc_channels[6] = validateField(cmd, "y", Json_de::value_t::number_integer)
+      de_rc_channels[6] = validateField(cmd, "y", Json_de::value_t::number_integer)
                            ? cmd["y"].get<int>()
                            : SKIP_RC_CHANNEL;
-      rc_channels[7] = validateField(cmd, "z", Json_de::value_t::number_integer)
+      de_rc_channels[7] = validateField(cmd, "z", Json_de::value_t::number_integer)
                            ? cmd["z"].get<int>()
                            : SKIP_RC_CHANNEL;
     }
 
-    m_fcbMain.updateRemoteControlChannels(rc_channels);
-  }
-  break;
+    m_fcbMain.updateRemoteControlChannels(de_rc_channels);
+  } break;
 
   // This message was using for Telemetry. It has been replaced with UDPProxy
   // However the message itself is still valid and can be used to send mavlink
@@ -822,7 +907,7 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
      * my address & other adress are arbitrary.
      * you can switch between them
      */
-    const bool enable = cmd["en"].get<bool>();
+    const bool enable = cmd["en"].is_null() ? false : cmd["en"].get<bool>();
     const std::string my_address = socket1["address"].get<std::string>();
     const int my_port = socket1["port"].get<int>();
     const std::string others_address = socket2["address"].get<std::string>();
@@ -839,27 +924,79 @@ void CFCBAndruavMessageParser::parseCommand(Json_de &andruav_message,
     std::cout << cmd.dump() << std::endl;
 
     float x_ratio, yz_ratio;
-    bool is_forward_camera = true;
     for (const auto &target_item : cmd["t"]) {
       x_ratio = target_item["x"].get<double>();
 
       if (target_item.contains("y")) {
         yz_ratio = target_item["y"].get<double>();
         break;
-      } else if (target_item.contains("z")) {
-        is_forward_camera = false;
-        yz_ratio = target_item["z"].get<double>();
-        break;
-      }
+      } 
     }
-    m_tracking_manager.onTrack(x_ratio, yz_ratio, is_forward_camera);
+    de::fcb::depilot::CDEPilotTracking::getInstance().processTrackingData(x_ratio, yz_ratio);
   } break;
 
-  case TYPE_AndruavMessage_TargetTracking_STATUS: {
+  case TYPE_AndruavMessage_TrackingTarget_STATUS: {
     if (!cmd["a"].is_number_integer())
       break;
 
-    m_tracking_manager.onStatusChanged(cmd["a"].get<int>());
+      const int status= cmd["a"].get<int>();
+      const uint8_t tracking_camera_direction= cmd["b"].get<int>();
+      const bool ai_priority= cmd["c"].get<bool>();
+      
+      m_tracking_manager.onStatusChanged(status, tracking_camera_direction, ai_priority);
+  } break;
+
+  case TYPE_AndruavMessage_PRECLAND_TARGET: {
+    // Every field is validated before use - a malformed message must never
+    // reach the FC as a LANDING_TARGET.
+    if ((!validateField(cmd, "x", Json_de::value_t::number_float)) &&
+        (!validateField(cmd, "x", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "x", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "y", Json_de::value_t::number_float)) &&
+        (!validateField(cmd, "y", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "y", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "z", Json_de::value_t::number_float)) &&
+        (!validateField(cmd, "z", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "z", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "ax", Json_de::value_t::number_float)) &&
+        (!validateField(cmd, "ax", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "ax", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "ay", Json_de::value_t::number_float)) &&
+        (!validateField(cmd, "ay", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "ay", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "n", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "n", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "e", Json_de::value_t::number_float)) &&
+        (!validateField(cmd, "e", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "e", Json_de::value_t::number_unsigned)))
+      break;
+    if ((!validateField(cmd, "t", Json_de::value_t::number_integer)) &&
+        (!validateField(cmd, "t", Json_de::value_t::number_unsigned)))
+      break;
+    if (!validateField(cmd, "v", Json_de::value_t::boolean))
+      break;
+
+    const int target_num =
+        cmd.contains("tn") && cmd["tn"].is_number() ? cmd["tn"].get<int>() : 0;
+
+    m_precland_manager.onPreclandTarget(
+        cmd["x"].get<double>(), cmd["y"].get<double>(), cmd["z"].get<double>(),
+        cmd["ax"].get<double>(), cmd["ay"].get<double>(), cmd["n"].get<int>(),
+        cmd["e"].get<double>(), cmd["t"].get<int64_t>(), cmd["v"].get<bool>(),
+        target_num);
+  } break;
+
+  case TYPE_AndruavMessage_PRECLAND_STATUS: {
+    if (!cmd["a"].is_number_integer())
+      break;
+
+    m_precland_manager.onPreclandStatus(cmd["a"].get<int>());
   } break;
   }
 }

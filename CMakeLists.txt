@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.1.0)
+cmake_minimum_required(VERSION 3.10)
 
 if(NOT WIN32)
   string(ASCII 27 Esc)
@@ -31,9 +31,9 @@ endif()
 set(VERSION_FILE "${CMAKE_SOURCE_DIR}/.version")
 
 # Manually set major, minor, and bugfix versions (you can change these)
-set(MAJOR_VERSION 5)
-set(MINOR_VERSION 6)
-set(BUGFIX_VERSION 8)
+set(MAJOR_VERSION 7)
+set(MINOR_VERSION 4)
+set(BUGFIX_VERSION 5)
 
 if(EXISTS ${VERSION_FILE})
     file(READ ${VERSION_FILE} CURRENT_VERSION)
@@ -87,8 +87,12 @@ SET (CMAKE_CXX_COMPILER /usr/bin/g++)
 #C++ Version
 SET(CMAKE_CXX_STANDARD 17)
 SET(CMAKE_CXX_STANDARD_REQUIRED True)
+SET(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Threads REQUIRED)
+
+# Find OpenSSL package
+find_package(OpenSSL REQUIRED)
 
 
 # Define an option for user control over DETAILED_DEBUG
@@ -127,6 +131,7 @@ add_compile_options(
 add_compile_definitions(
     $<$<CONFIG:DEBUG>:DEBUG>
     $<$<CONFIG:RELEASE>:RELEASE>
+    # DEBUG_CHECK_INTEGRITY
 )
 
 # add_link_options(
@@ -141,6 +146,7 @@ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--no-export-dynamic")
 
 file(GLOB folder_sdk "./mavlink_sdk/src/*.cpp")
 file(GLOB folder_sdk_helper "./mavlink_sdk/src/helpers/*.cpp")
+file(GLOB folder_sdk_tlog "./mavlink_sdk/src/tlog/*.cpp")
 file(GLOB folder_src "./src/*.cpp")
 file(GLOB folder_helpers "./src/helpers/*.cpp")
 file(GLOB folder_udpproxy "./src/udp_proxy/*.cpp")
@@ -152,12 +158,14 @@ file(GLOB folder_geofence "./src/geofence/*.cpp")
 file(GLOB folder_general_mission_planner "./src/de_general_mission_planner/*.cpp")
 file(GLOB folder_swarm "./src/swarm/*.cpp")
 file(GLOB folder_tracking "./src/tracking/*.cpp")
+file(GLOB folder_precland "./src/precland/*.cpp")
+file(GLOB folder_de_pilot "./src/de_pilot/*.cpp")
 
 
 
 set(files ${folder_src} ${folder_udpproxy} ${folder_uavos} ${folder_uavos1} ${folder_uavos2} ${folder_helpers}
  ${folder_mission} ${folder_geofence}  ${folder_swarm}
- ${folder_sdk} ${folder_sdk_helper} ${folder_tracking} ${folder_general_mission_planner})
+ ${folder_sdk} ${folder_sdk_helper} ${folder_sdk_tlog} ${folder_tracking} ${folder_precland} ${folder_general_mission_planner} ${folder_de_pilot})
 
 include_directories(${PROJECT_SOURCE_DIR}/3rdparty)
 include_directories (${PROJECT_SOURCE_DIR}/mavlink_sdk/src)
@@ -171,11 +179,12 @@ set_target_properties( de_mavlink
                 )
 
 
-target_link_libraries(de_mavlink  Threads::Threads)
+target_link_libraries(de_mavlink  Threads::Threads OpenSSL::SSL OpenSSL::Crypto)
 
 # Conditionally define DDEBUG based on the DDEBUG option
 target_compile_definitions(de_mavlink PRIVATE
     $<$<BOOL:${DDEBUG}>:DDEBUG>
+    $<$<CONFIG:DEBUG>:DEBUG_UNIX>
 )
 
 SET(OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/bin)

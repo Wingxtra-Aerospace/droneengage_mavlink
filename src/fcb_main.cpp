@@ -12,9 +12,10 @@
 
 #include "./de_common/helpers/colors.hpp"
 #include "./de_common/helpers/helpers.hpp"
-
+#include "./de_common/de_databus/sync_fire_events.hpp"
 #include "./de_common/de_databus/configFile.hpp"
 #include "./de_common/de_databus/localConfigFile.hpp"
+#include "./de_common/de_databus/sync_fire_events.hpp"
 
 #include "fcb_modes.hpp"
 
@@ -28,6 +29,8 @@
 #include "./geofence/fcb_geo_fence_manager.hpp"
 #include "./mission/mission_manager.hpp"
 #include "./tracking/fcb_tracking_manager.hpp"
+#include "./precland/fcb_precland_manager.hpp"
+#include "./de_pilot/fcb_de_pilot_manager.hpp"
 
 using Json_de = nlohmann::json;
 using namespace de::fcb;
@@ -50,7 +53,7 @@ void CFCBMain::OnMessageReceived(const de::comm::CUDPProxy *udp_proxy,
   if (!isUdpProxyMavlinkAvailable() || getAndruavVehicleInfo().is_gcs_blocked)
     return;
 
-  const u_int64_t now = get_time_usec();
+  const u_int64_t now = get_time_usec_monotonic();
   m_last_access_telemetry = now;
 
   mavlink_status_t status;
@@ -124,7 +127,7 @@ bool CFCBMain::connectToFCB() {
     return true;
 
   case CONNECTION_TYPE_UDP:
-    std::cout << _INFO_CONSOLE_TEXT << "UDP Connection Initializing"
+    std::cout << _INFO_CONSOLE_TEXT << "UDP FCB-Connection Initializing"
               << _NORMAL_CONSOLE_TEXT_ << std::endl;
     m_mavlink_sdk.connectUDP(
         (m_jsonConfig["fcb_connection_uri"])["ip"].get<std::string>().c_str(),
@@ -132,7 +135,7 @@ bool CFCBMain::connectToFCB() {
     return true;
 
   case CONNECTION_TYPE_TCP:
-    std::cout << _INFO_CONSOLE_TEXT << "TCP Connection Initializing"
+    std::cout << _INFO_CONSOLE_TEXT << "TCP FCB-Connection Initializing"
               << _NORMAL_CONSOLE_TEXT_ << std::endl;
     m_mavlink_sdk.connectTCP(
         (m_jsonConfig["fcb_connection_uri"])["ip"].get<std::string>().c_str(),
@@ -176,6 +179,16 @@ bool CFCBMain::init() {
 
   m_udp_proxy_requested_enabled = m_enable_udp_telemetry_in_config;
 
+  if (m_jsonConfig.contains("tlog_enabled") && m_jsonConfig["tlog_enabled"].is_boolean()) {
+    auto& tlog_enabled = m_jsonConfig["tlog_enabled"];
+    m_vehicle.enableLog(tlog_enabled);
+    std::cout << _SUCCESS_CONSOLE_BOLD_TEXT_ << "Variable "
+              << _INFO_CONSOLE_BOLD_TEXT << " tlog_enabled "
+              << _SUCCESS_CONSOLE_BOLD_TEXT_ << " is set to "
+              << _INFO_CONSOLE_BOLD_TEXT << (tlog_enabled ? "true" : "false") 
+              << _NORMAL_CONSOLE_TEXT_ << std::endl;
+  }
+
   if (m_jsonConfig.contains("mavlink_ids") && m_jsonConfig["mavlink_ids"].is_object()) {
     auto& mavlink_ids = m_jsonConfig["mavlink_ids"];
     
@@ -198,11 +211,11 @@ bool CFCBMain::init() {
         mavlink_ids["only_allow_ardupilot_compid"].is_number()) {
       const uint32_t comp_id = mavlink_ids["only_allow_ardupilot_compid"].get<int>();
       std::cout << _SUCCESS_CONSOLE_BOLD_TEXT_ << "Variable "
-                << _INFO_CONSOLE_BOLD_TEXT << " only_allow_ardupilot_compid "
+                << _ERROR_CONSOLE_BOLD_TEXT_ << " only_allow_ardupilot_compid "
                 << _SUCCESS_CONSOLE_BOLD_TEXT_ << " is set to "
                 << _INFO_CONSOLE_BOLD_TEXT << comp_id << _NORMAL_CONSOLE_TEXT_
                 << std::endl;
-      std::cout << _INFO_CONSOLE_BOLD_TEXT << "NOTE OTHER SYS-IDs will be"
+      std::cout << _ERROR_CONSOLE_BOLD_TEXT_ << "NOTE OTHER SYS-IDs will be"
                 << _ERROR_CONSOLE_BOLD_TEXT_ << " IGNORED"
                 << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
@@ -276,6 +289,10 @@ bool CFCBMain::init() {
   }
 
   de::fcb::mission::CMissionManager::getInstance().getAndruavMission().clear();
+  
+  // Initialize DE Pilot Manager
+  de::fcb::depilot::CDEPilotManager::getInstance().init();
+  
   m_andruav_vehicle_info.rc_sub_action = RC_SUB_ACTION::RC_SUB_ACTION_RELEASED;
 
   m_scheduler_thread = std::thread{[&]() { loopScheduler(); }};
@@ -300,6 +317,9 @@ bool CFCBMain::uninit() {
             << _NORMAL_CONSOLE_TEXT_ << std::endl;
 #endif
 
+  
+// Uninitialize DE Pilot Manager
+  de::fcb::depilot::CDEPilotManager::getInstance().init();
   return true;
 }
 
@@ -464,7 +484,13 @@ void CFCBMain::readConfigParameters() {
 void CFCBMain::remoteControlSignal() {
   if (!m_andruav_vehicle_info.rc_command_active)
     return;
-  const u_int64_t now = get_time_usec();
+    
+  // Disable RC command sending during DEPilot operations to prevent interference
+  if (!de::fcb::depilot::CDEPilotManager::getInstance().getAllowRCControl()) {
+    return;
+  }
+  
+  const u_int64_t now = get_time_usec_monotonic();
 
   switch (m_andruav_vehicle_info.rc_sub_action) {
   case RC_SUB_ACTION::RC_SUB_ACTION_RELEASED: {
@@ -555,10 +581,17 @@ void CFCBMain::loopScheduler() {
 
     if (m_counter % 10 == 0) { // each 100 msec
       fcb_swarm_leader.handleSwarmsAsLeader();
+
+      // Update DRONEENGAGE_PILOT operations
+      if (de::fcb::depilot::CDEPilotManager::getInstance().getActive()) {
+        updateDEPilotOperations();
+      }
     }
 
     if (m_counter % 20 == 0) { // each 200 msec
       remoteControlSignal();
+      
+      
     }
 
     if (m_counter % 30 == 0) { // each 300 msec
@@ -624,6 +657,14 @@ void CFCBMain::loopScheduler() {
         de::fcb::tracking::CTrackingManager &cTracking_manager =
             de::fcb::tracking::CTrackingManager::getInstance();
         cTracking_manager.reloadParametersIfConfigChanged();
+
+        de::fcb::precland::CPreclandManager &cPrecland_manager =
+            de::fcb::precland::CPreclandManager::getInstance();
+        cPrecland_manager.reloadParametersIfConfigChanged();
+
+        de::fcb::depilot::CDEPilotManager &cDepilot_manager =
+            de::fcb::depilot::CDEPilotManager::getInstance();
+        cDepilot_manager.reloadParametersIfConfigChanged();
       }
     }
 
@@ -680,7 +721,8 @@ void CFCBMain::OnMessageReceived(const mavlink_message_t &mavlink_message, const
     // if streaming active check each message to forward. Messages are forwarded regardless of the processed_by_vehicle flag.
     // of being processed by vehicle or not.
     if (m_mavlink_optimizer.shouldForwardThisMessage(mavlink_message)) {
-      const u_int64_t now = get_time_usec();
+      // UdpProxy
+      const u_int64_t now = get_time_usec_monotonic();
       const u_int64_t last_access_duration = (now - m_last_access_telemetry);
       const bool recent_udp_activity =
           (last_access_duration < UDP_PROXY_TIMEOUT);
@@ -702,6 +744,13 @@ void CFCBMain::OnMessageReceived(const mavlink_message_t &mavlink_message, const
 void CFCBMain::OnConnected(const bool &connected) {
   if (m_andruav_vehicle_info.use_fcb != connected) {
     m_andruav_vehicle_info.use_fcb = connected;
+    
+    Json_de mavlink_event_message = Json_de::object();
+    if (connected) {
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_CONNECTED, mavlink_event_message, false);
+    } else {
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_DISCONNECTED, mavlink_event_message, false);
+    }
   }
 
   return;
@@ -714,7 +763,7 @@ void CFCBMain::OnConnected(const bool &connected) {
 void CFCBMain::OnHeartBeat() {
   if (m_andruav_vehicle_info.is_flying) {
     m_andruav_vehicle_info.flying_last_start_time =
-        (get_time_usec() - m_last_start_flying);
+        (get_time_usec_monotonic() - m_last_start_flying);
   }
 
   return;
@@ -766,6 +815,9 @@ void CFCBMain::OnBoardRestarted() {
             << _ERROR_CONSOLE_BOLD_TEXT_ << "Flight Controller Restarted"
             << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
+  Json_de mavlink_event_message = Json_de::object();
+  m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_FCB_RESTARTED, mavlink_event_message, false);
+            
   m_fcb_facade.sendErrorMessage(
       std::string(ANDRUAV_PROTOCOL_SENDER_ALL_GCS), 0, ERROR_TYPE_LO7ETTA7AKOM,
       NOTIFICATION_TYPE_ERROR, "FCB board has been restarted");
@@ -779,6 +831,14 @@ void CFCBMain::OnArmed(const bool &armed, const bool &ready_to_arm) {
             << _NORMAL_CONSOLE_TEXT_ << std::endl;
 
   m_andruav_vehicle_info.is_armed = armed;
+  
+  Json_de mavlink_event_message = Json_de::object();
+  if (armed) {
+    mavlink_event_message["r"] = ready_to_arm;
+    m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_ARMED, mavlink_event_message, false);
+  } else {
+    m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_DISARMED, mavlink_event_message, false);
+  }
   m_andruav_vehicle_info.is_ready_to_arm = ready_to_arm;
 
   m_fcb_facade.API_IC_sendID(std::string());
@@ -793,7 +853,7 @@ void CFCBMain::OnFlying(const bool &is_flying) {
 
   if (m_andruav_vehicle_info.is_flying != is_flying) {
     if (is_flying == true) {
-      m_last_start_flying = get_time_usec();
+      m_last_start_flying = get_time_usec_monotonic();
       // start capture a flying
       m_andruav_vehicle_info.flying_last_start_time = 0;
     } else {
@@ -805,6 +865,14 @@ void CFCBMain::OnFlying(const bool &is_flying) {
     }
 
     m_andruav_vehicle_info.is_flying = is_flying;
+    
+    Json_de mavlink_event_message = Json_de::object();
+    if (is_flying) {
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_FLYING, mavlink_event_message, false);
+    } else {
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_LANDED, mavlink_event_message, false);
+    }
+    
     m_fcb_facade.API_IC_sendID(std::string());
   }
 
@@ -927,6 +995,10 @@ void CFCBMain::OnMissionACK(const int &result, const int &mission_type,
 void CFCBMain::OnWaypointReached(const int &seq) {
   m_andruav_vehicle_info.current_waypoint = seq;
   m_fcb_facade.sendWayPointReached(std::string(), seq);
+  
+  Json_de mavlink_event_message = Json_de::object();
+  mavlink_event_message["sequence"] = seq;
+  m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MISSION_STARTED, mavlink_event_message, false);
 
   return;
 }
@@ -1042,6 +1114,42 @@ void CFCBMain::OnModeChanges(const uint32_t &custom_mode,
   // vehicle mode is mapped here to andruav mode.
   m_andruav_vehicle_info.flying_mode = CFCBModes::getAndruavMode(
       custom_mode, CFCBModes::getAndruavVehicleType(firmware_type), autopilot);
+  
+  // Send sync fire event for mode change
+  Json_de mavlink_event_message = Json_de::object();
+  mavlink_event_message["mode"] = m_andruav_vehicle_info.flying_mode;
+  mavlink_event_message["custom_mode"] = custom_mode;
+  
+  switch (m_andruav_vehicle_info.flying_mode) {
+    case VEHICLE_MODE_ALT_HOLD:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_ALT_HOLD, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_GUIDED:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_GUIDED, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_GUIDED_NO_GPS:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_GUIDED_NO_GPS, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_AUTO:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_AUTO, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_RTL:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_RTL, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_STABILIZE:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_STABILIZE, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_LOITER:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_LOITER, mavlink_event_message, false);
+      break;
+    case VEHICLE_MODE_POS_HOLD:
+      m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_MODE_POSHOLD, mavlink_event_message, false);
+      break;
+    default:
+      // For other modes, we can send a generic mode change event if needed
+      break;
+  }
+  depilot::CDEPilotManager::getInstance().OnFlightModeChanged();
   adjustRemoteJoystickByMode(m_andruav_vehicle_info.rc_sub_action);
   m_fcb_facade.API_IC_sendID(std::string());
 
@@ -1051,6 +1159,12 @@ void CFCBMain::OnModeChanges(const uint32_t &custom_mode,
 void CFCBMain::OnHomePositionUpdated(
     const mavlink_home_position_t &home_position) {
   m_fcb_facade.sendHomeLocation(std::string());
+  
+  Json_de mavlink_event_message = Json_de::object();
+  mavlink_event_message["lat"] = home_position.latitude;
+  mavlink_event_message["lng"] = home_position.longitude;
+  mavlink_event_message["alt"] = home_position.altitude;
+  m_fcb_facade.sendSyncFireEvent(std::string(), DRONE_HOME_SET, mavlink_event_message, false);
 
   return;
 }
@@ -1201,10 +1315,10 @@ void CFCBMain::alertDroneEngageOffline() {
  * @callgraph
  * @return int16_t [1000,2000]
  */
-void CFCBMain::calculateChannels(const int16_t scaled_channels[18],
-                                 const bool ignode_dead_band, int16_t *output) {
+void CFCBMain::calculateChannels(const int16_t scaled_channels[MAX_RC_CHANNELS],
+                                 const bool ignode_dead_band, uint16_t *output) {
 
-  for (int i = 0; i < 18; ++i) {
+  for (int i = 0; i < MAX_RC_CHANNELS; ++i) {
     int scaled_channel = scaled_channels[i];
 
     // --- Stage 1: Handle Ignored/Disabled Channels ---
@@ -1386,7 +1500,7 @@ void CFCBMain::enableRemoteControl() {
     std::cout <<__FILE__ << "." << __FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG:RC:" << std::string() << _NORMAL_CONSOLE_TEXT_ << std::endl;  
   #endif
 
-  m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec();
+  m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec_monotonic();
   m_andruav_vehicle_info.rc_command_active =
       false; // remote control data will enable it
   m_andruav_vehicle_info.rc_sub_action =
@@ -1415,13 +1529,12 @@ void CFCBMain::enableRemoteControlGuided() {
     std::cout <<__FILE__ << "." << __FUNCTION__ << " line:" << __LINE__ << "  "  << _LOG_CONSOLE_TEXT << "DEBUG:RC:" << std::string() << _NORMAL_CONSOLE_TEXT_ << std::endl;  
   #endif
 
-  m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec();
+  m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec_monotonic();
   m_andruav_vehicle_info.rc_command_active =
       false; // remote control data will enable it
 
   // release channels
-  memset(m_andruav_vehicle_info.rc_channels, 0,
-         RC_CHANNELS_MAX * sizeof(int16_t));
+  std::fill_n(m_andruav_vehicle_info.rc_channels, RC_CHANNELS_MAX, SKIP_RC_CHANNEL);
   mavlinksdk::CMavlinkCommand::getInstance().releaseRCChannels();
 
   m_andruav_vehicle_info.rc_sub_action =
@@ -1471,49 +1584,69 @@ void CFCBMain::adjustRemoteJoystickByMode(RC_SUB_ACTION rc_sub_action) {
 }
 
 void CFCBMain::updateTrackingControlChannels(
-    const int16_t rc_channels[RC_CHANNEL_TRACKING_COUNT]) {
-  // In this mode send values via ctrlGuidedVelocityInLocalFrame
+    const int16_t rc_channels_tracker[RC_CHANNEL_TRACKING_COUNT]) {
+  // In GUIDED mode send values via ctrlGuidedVelocityInLocalFrame
+  // In ALT-HOLD mode send values via sendRCChannels
 
-  int16_t rc_chammels_input[RC_CHANNELS_MAX] = {SKIP_RC_CHANNEL};
-  rc_chammels_input[m_rcmap_channels_info.rcmap_pitch] =
-      rc_channels[RC_CHANNEL_TRACKING_PITCH];
-  rc_chammels_input[m_rcmap_channels_info.rcmap_roll] =
-      rc_channels[RC_CHANNEL_TRACKING_ROLL];
-  rc_chammels_input[m_rcmap_channels_info.rcmap_throttle] =
-      rc_channels[RC_CHANNEL_TRACKING_THROTTLE];
-  rc_chammels_input[m_rcmap_channels_info.rcmap_yaw] =
-      rc_channels[RC_CHANNEL_TRACKING_YAW];
+  int16_t de_rc_chammels_input[RC_CHANNELS_MAX];
+  std::fill_n(de_rc_chammels_input, RC_CHANNELS_MAX, SKIP_RC_CHANNEL);
 
-  // m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec();
+  de_rc_chammels_input[m_rcmap_channels_info.rcmap_pitch] =
+      rc_channels_tracker[RC_CHANNEL_TRACKING_PITCH];
+  de_rc_chammels_input[m_rcmap_channels_info.rcmap_roll] =
+      rc_channels_tracker[RC_CHANNEL_TRACKING_ROLL];
+  de_rc_chammels_input[m_rcmap_channels_info.rcmap_throttle] =
+      rc_channels_tracker[RC_CHANNEL_TRACKING_THROTTLE];
+  de_rc_chammels_input[m_rcmap_channels_info.rcmap_yaw] =
+      rc_channels_tracker[RC_CHANNEL_TRACKING_YAW];
+
+  // m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec_monotonic();
   // m_andruav_vehicle_info.rc_command_active = true;
 
-  int16_t rc_chammels_pwm[RC_CHANNELS_MAX] = {0};
+  uint16_t rc_chammels_pwm[RC_CHANNELS_MAX] = {0,0,0,0,0,0,0,0,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX};
 
-  calculateChannels(rc_chammels_input, true, rc_chammels_pwm);
+  calculateChannels(de_rc_chammels_input, true, rc_chammels_pwm);
   if ((m_rcmap_channels_info.use_smart_rc) &&
       (m_rcmap_channels_info.is_valid)) {
-    mavlinksdk::CMavlinkCommand::getInstance().ctrlGuidedVelocityInLocalFrame(
-        !m_andruav_vehicle_info
-                .rc_channels_enabled[m_rcmap_channels_info.rcmap_pitch]
-            ? 0
-            : (1500 - rc_chammels_pwm[m_rcmap_channels_info.rcmap_pitch]) /
-                  100.0f,
-        !m_andruav_vehicle_info
-                .rc_channels_enabled[m_rcmap_channels_info.rcmap_roll]
-            ? 0
-            : (rc_chammels_pwm[m_rcmap_channels_info.rcmap_roll] - 1500) /
-                  100.0f,
-        !m_andruav_vehicle_info
-                .rc_channels_enabled[m_rcmap_channels_info.rcmap_throttle]
-            ? 0
-            : (1500 - rc_chammels_pwm[m_rcmap_channels_info.rcmap_throttle]) /
-                  100.0f,
-        !m_andruav_vehicle_info
-                .rc_channels_enabled[m_rcmap_channels_info.rcmap_yaw]
-            ? 0
-            : (rc_chammels_pwm[m_rcmap_channels_info.rcmap_yaw] - 1500) /
-                  1000.0f,
-        MAV_FRAME_BODY_OFFSET_NED);
+    
+    // Check flight mode to determine command type
+    if (m_andruav_vehicle_info.flying_mode == VEHICLE_MODE_GUIDED) {
+      // GUIDED mode: use velocity commands
+      mavlinksdk::CMavlinkCommand::getInstance().ctrlGuidedVelocityInLocalFrame(
+          !m_andruav_vehicle_info
+                  .rc_channels_enabled[m_rcmap_channels_info.rcmap_pitch]
+              ? 0
+              : (1500 - rc_chammels_pwm[m_rcmap_channels_info.rcmap_pitch]) /
+                    100.0f,
+          !m_andruav_vehicle_info
+                  .rc_channels_enabled[m_rcmap_channels_info.rcmap_roll]
+              ? 0
+              : (rc_chammels_pwm[m_rcmap_channels_info.rcmap_roll] - 1500) /
+                    100.0f,
+          !m_andruav_vehicle_info
+                  .rc_channels_enabled[m_rcmap_channels_info.rcmap_throttle]
+              ? 0
+              : (1500 - rc_chammels_pwm[m_rcmap_channels_info.rcmap_throttle]) /
+                    100.0f,
+          !m_andruav_vehicle_info
+                  .rc_channels_enabled[m_rcmap_channels_info.rcmap_yaw]
+              ? 0
+              : (rc_chammels_pwm[m_rcmap_channels_info.rcmap_yaw] - 1500) /
+                    1000.0f,
+          MAV_FRAME_BODY_OFFSET_NED);
+    } else {
+      // ALT-HOLD and other modes: use RC channel overrides like stabilization
+      uint16_t rc_channels_out[RC_CHANNELS_MAX];
+      std::fill_n(rc_channels_out, RC_CHANNELS_MAX, UINT16_MAX);
+        
+      
+      rc_channels_out[m_rcmap_channels_info.rcmap_pitch] = rc_chammels_pwm[m_rcmap_channels_info.rcmap_pitch];
+      rc_channels_out[m_rcmap_channels_info.rcmap_roll] = rc_chammels_pwm[m_rcmap_channels_info.rcmap_roll];
+      rc_channels_out[m_rcmap_channels_info.rcmap_throttle] = rc_chammels_pwm[m_rcmap_channels_info.rcmap_throttle];
+      rc_channels_out[m_rcmap_channels_info.rcmap_yaw] = rc_chammels_pwm[m_rcmap_channels_info.rcmap_yaw];
+      
+      mavlinksdk::CMavlinkCommand::getInstance().sendRCChannels2(rc_channels_out, RC_CHANNELS_MAX, UINT16_MAX);
+    }
   } else {
     // SKIP TRACKING
   }
@@ -1543,10 +1676,10 @@ void CFCBMain::updateRemoteControlChannels(
   case RC_SUB_ACTION::RC_SUB_ACTION_JOYSTICK_CHANNELS: {
     // In this mode send values via sendRCChannels
 
-    m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec();
+    m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec_monotonic();
     m_andruav_vehicle_info.rc_command_active = true;
 
-    int16_t rc_chammels_pwm[RC_CHANNELS_MAX] = {0};
+    uint16_t rc_chammels_pwm[RC_CHANNELS_MAX] = {0,0,0,0,0,0,0,0,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX};
 
     calculateChannels(rc_channels, true, rc_chammels_pwm);
 
@@ -1567,7 +1700,6 @@ void CFCBMain::updateRemoteControlChannels(
         m_andruav_vehicle_info.rc_channels[i] = rc_chammels_pwm[i];
       }
     }
-
     mavlinksdk::CMavlinkCommand::getInstance().sendRCChannels(
         m_andruav_vehicle_info.rc_channels, RC_CHANNELS_MAX);
   } break;
@@ -1575,10 +1707,10 @@ void CFCBMain::updateRemoteControlChannels(
   case RC_SUB_ACTION::RC_SUB_ACTION_JOYSTICK_CHANNELS_GUIDED: {
     // In this mode send values via ctrlGuidedVelocityInLocalFrame
 
-    m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec();
+    m_andruav_vehicle_info.rc_command_last_update_time = get_time_usec_monotonic();
     m_andruav_vehicle_info.rc_command_active = true;
 
-    int16_t rc_chammels_pwm[RC_CHANNELS_MAX] = {0};
+    uint16_t rc_chammels_pwm[RC_CHANNELS_MAX] = {0,0,0,0,0,0,0,0,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX};
 
     calculateChannels(rc_channels, true, rc_chammels_pwm);
     if ((m_rcmap_channels_info.use_smart_rc) &&
@@ -1673,6 +1805,8 @@ void CFCBMain::update_rcmap_info() {
   case MAV_AUTOPILOT::MAV_AUTOPILOT_ARDUPILOTMEGA:
   case MAV_AUTOPILOT::MAV_AUTOPILOT_GENERIC: {
     m_rcmap_channels_info.is_valid = false;
+
+    // converts RCMAP channels to 0 based instead of 1 based.
 
     mavlink_param_value_t rcmap =
         parameter_manager.getParameterByName("RCMAP_PITCH");
@@ -1791,7 +1925,7 @@ void CFCBMain::requestUdpProxyRecovery(const char *reason) {
   if (m_andruav_server_status != SOCKET_STATUS_REGISTERED)
     return;
 
-  const u_int64_t now = get_time_usec();
+  const u_int64_t now = get_time_usec_monotonic();
   if ((m_last_udp_proxy_request_time != 0) &&
       ((now - m_last_udp_proxy_request_time) <
        UDP_PROXY_RECOVERY_RETRY_INTERVAL)) {
@@ -1859,7 +1993,7 @@ void CFCBMain::updateUDPProxy(const bool &enabled, const std::string &udp_ip1,
       m_udp_proxy.enabled = true;
       m_udp_proxy_request_retry_count = 0;
       m_last_udp_proxy_request_time = 0;
-      m_last_access_telemetry = get_time_usec();
+      m_last_access_telemetry = get_time_usec_monotonic();
     } else {
       m_udp_proxy.enabled = false;
       PLOG(plog::error) << "UdpProxy local socket init failed";
@@ -1915,4 +2049,9 @@ void CFCBMain::requestChangeUDPProxyClientPort(
 
   m_last_udp_proxy_request_time = 0;
   requestUdpProxyRecovery("udp proxy fixed port changed");
+}
+
+void CFCBMain::updateDEPilotOperations() {
+    // Delegate to the pilot manager
+    de::fcb::depilot::CDEPilotManager::getInstance().updateOperations();
 }

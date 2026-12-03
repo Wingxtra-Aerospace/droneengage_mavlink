@@ -2,6 +2,7 @@
 #include "../de_common/helpers/helpers.hpp"
 
 #include "../de_common/de_databus/messages.hpp"
+#include "../de_common/de_databus/sync_fire_events.hpp"
 
 #include "../fcb_modes.hpp"
 #include "../geofence/fcb_geo_fence_manager.hpp"
@@ -258,7 +259,7 @@ void CGeoFenceManager::updateGeoFenceHitStatus()
         de::fcb::geofence::GEO_FENCE_STRUCT * g = geo_fence_struct_list[i];
         de::fcb::geofence::CGeoFenceBase * geo_fence = g->geoFence.get();
         const int local_index = geo_fence_struct_list[i]->local_index;
-        double current_position_in_zone = geo_fence->isInside(gpos.lat / 10000000.0f, gpos.lon / 10000000.0f, gpos.alt);
+        double current_position_in_zone = geo_fence->isInside(gpos.lat / 1e7, gpos.lon / 1e7, gpos.alt);
         double previous_position_in_zone = g->parties[local_index].get()->in_zone;
         
         if ((previous_position_in_zone == -INFINITY) || (signum(current_position_in_zone) != signum(previous_position_in_zone)))
@@ -295,6 +296,18 @@ void CGeoFenceManager::updateGeoFenceHitStatus()
                                         current_position_in_zone, 
                                         current_position_in_zone<=0,
                                         geo_fence->shouldKeepOutside());
+            const bool current_inside = (current_position_in_zone <= 0);
+            const std::string action = current_inside ? "enter" : "leave";
+            const std::string zone_type = geo_fence->shouldKeepOutside() ? "restricted" : "free";
+            const Json_de sync_message =
+            {
+                {"a", action},
+                {"t", zone_type},
+                {"z", current_inside},
+                {"n", geo_fence->getName()},
+                {"di", current_position_in_zone}
+            };
+            m_fcb_facade.sendSyncFireEvent(std::string(""), DRONE_FENCE_ACTION , sync_message, false);
         }
 
     }

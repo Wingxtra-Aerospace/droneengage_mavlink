@@ -48,6 +48,7 @@ typedef enum ANDRUAV_UNIT_MODE
     VEHICLE_MODE_ALT_HOLD                   = 7,
     VEHICLE_MODE_MANUAL                     = 8,
     VEHICLE_MODE_GUIDED                     = 9,
+    VEHICLE_MODE_GUIDED_NO_GPS              = 1000,
     VEHICLE_MODE_LOITER                     = 10,
     VEHICLE_MODE_POS_HOLD                   = 11,
     VEHICLE_MODE_LAND                       = 12,
@@ -105,6 +106,17 @@ typedef enum RC_SUB_ACTION
     RC_SUB_ACTION_JOYSTICK_CHANNELS_GUIDED      =   8
 } RC_SUB_ACTION;
 
+// DRONEENGAGE_PILOT operation states
+typedef enum DRONEENGAGE_PILOT_OPERATION 
+{
+    DEPILOT_OP_DISABLED         = 0,
+    DEPILOT_OP_CHANGE_ALTITUDE  = 1,
+    DEPILOT_OP_STABILIZATION    = 2,
+    DEPILOT_OP_TRACKING         = 3,
+    DEPILOT_OP_IDLE             = 999
+    // Exclusive modes - only one active at a time
+} DRONEENGAGE_PILOT_OPERATION;
+
 typedef struct ANDRUAV_VEHICLE_INFO 
 {
     std::string         party_id                           = std::string("");
@@ -131,13 +143,14 @@ typedef struct ANDRUAV_VEHICLE_INFO
      * 
      */
     bool                rc_command_active                   = false;      
-    u_int64_t           rc_command_last_update_time         = 0l;    
-    int16_t             rc_channels[18]                     = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-    int16_t             rc_channels_min[18]                 = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-    int16_t             rc_channels_max[18]                 = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
-    bool                rc_channels_enabled[18];
-    bool                rc_channels_reverse[18];
-    short               rc_block_channel                    =-1; // disabled
+    u_int64_t           rc_command_last_update_time         = 0l;
+    
+    uint16_t             rc_channels[18]                     = {0,0,0,0,0,0,0,0,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX};
+    uint16_t             rc_channels_min[18]                 = {0,0,0,0,0,0,0,0,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX};
+    uint16_t             rc_channels_max[18]                 = {0,0,0,0,0,0,0,0,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX,UINT16_MAX};
+    bool                 rc_channels_enabled[18];
+    bool                 rc_channels_reverse[18];
+    short                rc_block_channel                    =-1; // disabled
 
     
 }   ANDRUAV_VEHICLE_INFO;

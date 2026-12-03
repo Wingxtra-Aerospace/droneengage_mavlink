@@ -15,6 +15,7 @@ using Json_de = nlohmann::json;
 #include "./swarm/fcb_swarm_leader.hpp"
 #include "./swarm/fcb_swarm_follower.hpp"
 #include "./mission/mission_manager.hpp"
+#include "./de_pilot/fcb_de_pilot_manager.hpp"
 
 
 using namespace de::fcb;
@@ -81,6 +82,8 @@ void CFCBFacade::API_IC_sendID(const std::string&target_party_id)  const
             {"b", andruav_vehicle_info.is_tracking_mode},
             {"C", andruav_vehicle_info.rc_sub_action},
             {"B", andruav_vehicle_info.is_gcs_blocked},
+            {"DE", de::fcb::depilot::CDEPilotManager::getInstance().getActive()},
+            {"DO", (int)de::fcb::depilot::CDEPilotManager::getInstance().getCurrentOperation()},
 
             {"n", (int)fcb_swarm_manager.getFormationAsFollower()},
             {"o", (int)fcb_swarm_manager.getFormationAsLeader()},
@@ -604,8 +607,8 @@ void CFCBFacade::sendHomeLocation(const std::string&target_party_id)  const
     */
     Json_de message=
     {
-        {"T", home.latitude / 10000000.0f},
-        {"O", home.longitude / 10000000.0f},
+        {"T", home.latitude / 1e7},
+        {"O", home.longitude / 1e7},
         {"A", home.altitude / 1000.0f}
     };
 
@@ -1012,6 +1015,17 @@ void CFCBFacade::sendSyncFireEvent(const std::string&target_party_id, const std:
    
 }
 
+void CFCBFacade::sendSyncFireEvent(const std::string&target_party_id, const std::string event_sid, const Json_de& json_event_message , const bool internal_only) const
+{
+    Json_de message =
+    {
+        {"d", event_sid},
+        {"m", json_event_message}
+    };
+                
+    m_module.sendJMSG (target_party_id, message, TYPE_AndruavMessage_Sync_EventFire, internal_only);
+   
+}
 
 /**
  * This is an INTERMODULE Message ONLY used to tell communicator about the current mission item so that

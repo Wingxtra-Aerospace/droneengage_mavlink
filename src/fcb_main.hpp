@@ -281,6 +281,7 @@ namespace fcb
             bool m_fcb_connected = false;
             bool m_enable_udp_telemetry_in_config = false; // defined in config file.
             bool m_udp_proxy_requested_enabled = false;
+            int m_camera_heartbeat_component_id = MAV_COMP_ID_CAMERA;
             uint16_t m_udp_telemetry_fixed_port = 0;
             uint64_t m_last_access_telemetry = 0;
             uint64_t m_last_udp_proxy_request_time = 0;
